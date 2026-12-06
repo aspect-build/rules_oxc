@@ -1,0 +1,6 @@
+module(name = "oxc_clone_private_perf")
+
+bazel_dep(name = "aspect_rules_oxc", version = "0.0.0")
+
+# run.sh supplies --override_module to point this at a disposable copy of
+# the rules under test; there is no private repository dependency.

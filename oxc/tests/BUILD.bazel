@@ -1642,6 +1642,28 @@ diff_test(
     file2 = "snapshots/main.js",
 )
 
+# Explicit-only integration check: the pinned prebuilt lacks the private worker
+# protocol, so //... must not build this target or its test.
+oxc_transpiler(
+    name = "transpile_clone_private_worker",
+    srcs = [
+        "src/main.ts",
+        "src/util.mts",
+    ],
+    emit_dts = True,
+    experimental_darwin_clone_private_inline_multi = True,
+    out_dir = "cloneprivate",
+    root_dir = "src",
+    tags = ["manual"],
+)
+
+diff_test(
+    name = "clone_private_worker_test",
+    file1 = "cloneprivate/main.js",
+    file2 = "snapshots/main.js",
+    tags = ["manual"],
+)
+
 oxc_transpiler(
     name = "transpile_negative_cpus",
     srcs = ["src/main.ts"],

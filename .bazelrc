@@ -18,12 +18,14 @@ common --check_direct_dependencies=off
 #   bazel test //oxc/... --config=local-transpiler
 # All three platform repos point at the same dir; only the exec platform's
 # repo is ever materialized, so a single staged binary is sufficient.
-# The +_repo_rules+ prefix is the canonical name of use_repo_rule repos
-# declared in the root MODULE.bazel; --override_repository does not resolve
-# apparent names for these.
+# use_repo_rule repositories use +_repo_rules+ in released Bazel and
+# +http_file+ in patched builds. Unused overrides are ignored.
 common:local-transpiler --override_repository=+_repo_rules+transpiler_aarch64_apple_darwin=%workspace%/tools/transpiler-override
 common:local-transpiler --override_repository=+_repo_rules+transpiler_aarch64_unknown_linux_gnu=%workspace%/tools/transpiler-override
 common:local-transpiler --override_repository=+_repo_rules+transpiler_x86_64_unknown_linux_gnu=%workspace%/tools/transpiler-override
+common:local-transpiler --override_repository=+http_file+transpiler_aarch64_apple_darwin=%workspace%/tools/transpiler-override
+common:local-transpiler --override_repository=+http_file+transpiler_aarch64_unknown_linux_gnu=%workspace%/tools/transpiler-override
+common:local-transpiler --override_repository=+http_file+transpiler_x86_64_unknown_linux_gnu=%workspace%/tools/transpiler-override
 
 # Load any settings specific to the current user.
 # .bazelrc.user should appear in .gitignore so that settings are not shared with team members

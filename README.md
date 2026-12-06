@@ -75,6 +75,31 @@ The action reserves CPUs from Bazel's local scheduler via the `cpus` attribute.
 By default it scales logarithmically with the number of `srcs` (2 threads at 3
 files, 3 at 10, 4 at 100, capped at 4); set `cpus` explicitly to override.
 
+The experimental `experimental_darwin_clone_private_inline_multi` attribute
+requires a transpiler prebuilt that supports Bazel's private-input-root worker
+startup protocol. The currently pinned 0.0.8 release binary does not; enabling
+the attribute with that binary fails before the first worker request. A release
+of the updated prebuilt is required before the opt-in is usable without a
+local binary override. Normal one-shot transpilation is unaffected.
+
+To run the opt-in integration test locally on macOS arm64, use a patched Bazel
+that supports clone-private OXC worker startup and inline response routing.
+From the repository root, build and stage this checkout's compatible transpiler,
+then explicitly select the worker strategy:
+
+```sh
+tools/local-transpiler.sh
+PATCHED_BAZEL=/absolute/path/to/patched/bazel-dev
+"$PATCHED_BAZEL" test //oxc/tests:clone_private_worker_test \
+  --config=local-transpiler \
+  --experimental_darwin_sandbox_clone_private_workers \
+  --modify_execution_info=OxcTranspile=+no-cache \
+  --strategy=OxcTranspile=worker
+```
+
+The test and its two-source transpiler target are tagged `manual`, so ordinary
+`//...` CI continues to use the pinned prebuilt without exercising the opt-in.
+
 ## Supported platforms
 
 Transpile actions run a prebuilt binary, so the *execution* platform (the

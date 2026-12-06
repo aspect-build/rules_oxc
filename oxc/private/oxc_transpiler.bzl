@@ -166,11 +166,6 @@ def _run_transpile(ctx, srcs, js_outs, dts_outs, map_outs, dts_map_outs, cpus):
         if emit_dts:
             manifest_entries.append(dts_outs[i] if dts_outs[i] else "")
 
-    manifest_args = ctx.actions.args()
-    manifest_args.add_all(manifest_entries)
-    manifest_args.use_param_file("%s", use_always = True)
-    manifest_args.set_param_file_format("multiline")
-
     args = ctx.actions.args()
     if js_outs:
         args.add("--emit-js")
@@ -222,19 +217,46 @@ def _run_transpile(ctx, srcs, js_outs, dts_outs, map_outs, dts_map_outs, cpus):
         args.add("--remove-comments")
     if cpus > 1:
         args.add("--cpus", str(cpus))
-    args.add("--manifest")
 
     execution_requirements = {"supports-path-mapping": "1"}
+    if ctx.attr.experimental_darwin_clone_cached_executable:
+        execution_requirements["supports-darwin-clone-cached-executable"] = "1"
     if cpus > 1:
         execution_requirements["cpu:%d" % cpus] = ""
 
+    run_options = {}
+    if ctx.attr.experimental_darwin_clone_private_inline_multi:
+        # Only the final @flagfile is sent in WorkRequest; Bazel adds
+        # --persistent_worker to the executable's startup arguments.
+        args.add("--")
+        args.add_all(manifest_entries)
+        args.use_param_file("@%s", use_always = True)
+        args.set_param_file_format("multiline")
+        arguments = [args]
+        execution_requirements.update({
+            "supports-workers": "1",
+            "requires-worker-protocol": "proto",
+            "supports-darwin-clone-private-worker-bootstrap": "1",
+            "supports-darwin-clone-private-inline-multi": "1",
+            "no-remote": "1",
+        })
+        run_options["env"] = {"BAZEL_BINDIR": ".", "TMPDIR": "/tmp"}
+    else:
+        args.add("--manifest")
+        manifest_args = ctx.actions.args()
+        manifest_args.add_all(manifest_entries)
+        manifest_args.use_param_file("%s", use_always = True)
+        manifest_args.set_param_file_format("multiline")
+        arguments = [args, manifest_args]
+
     ctx.actions.run(
-        inputs = srcs,
-        arguments = [args, manifest_args],
+        inputs = srcs + ([] if ctx.attr.experimental_darwin_clone_private_inline_multi else [ctx.file._source_binary]),
+        arguments = arguments,
         mnemonic = "OxcTranspile",
-        executable = ctx.executable._tool,
+        executable = ctx.executable._private_tool if ctx.attr.experimental_darwin_clone_private_inline_multi else ctx.executable._tool,
         outputs = js_outs + [out for out in dts_outs if out] + map_outs + dts_map_outs,
         execution_requirements = execution_requirements,
+        **run_options
     )
 
 def _oxc_transpiler_impl(ctx):
@@ -342,6 +364,8 @@ def _oxc_transpiler_impl(ctx):
                     dts_map_outs.append(ctx.actions.declare_file(out_path + ".map"))
 
     if transpile_srcs:
+        if ctx.attr.experimental_darwin_clone_private_inline_multi and len(js_outs) + len(dts_outs) + len(map_outs) + len(dts_map_outs) > 256:
+            fail("experimental_darwin_clone_private_inline_multi supports at most 256 transpiler outputs per action.")
         cpus = ctx.attr.cpus or _default_cpus(len(transpile_srcs))
         _run_transpile(ctx, transpile_srcs, transpile_js_outs, transpile_dts_outs, map_outs, dts_map_outs, min(cpus, len(transpile_srcs)))
 
@@ -416,6 +440,18 @@ _oxc_transpiler_rule = rule(
                   "to transpile: one per decimal digit of the file count, " +
                   "plus one (2 at 3 files, 3 at 10), at most {}. Explicit " +
                   "values are still capped at one per file.".format(_MAX_DEFAULT_CPUS),
+        ),
+        "experimental_darwin_clone_cached_executable": attr.bool(
+            default = True,
+            doc = "Opt the declared OXC tool into Bazel's experimental Darwin clone cache.",
+        ),
+        "experimental_darwin_clone_private_inline_multi": attr.bool(
+            default = False,
+            doc = "Use the confined OXC proto worker with bounded multi-entry inline " +
+                  "outputs. Requires a Bazel build with verified OXC clone-private " +
+                  "startup/response routing and " +
+                  "--experimental_darwin_sandbox_clone_private_workers. At most " +
+                  "256 transpiler outputs per action; CPU selection is unchanged.",
         ),
         "emit_js": attr.bool(
             default = True,
@@ -598,6 +634,17 @@ _oxc_transpiler_rule = rule(
             default = "//oxc/private:transpiler",
             cfg = "exec",
         ),
+        # Declare the physical file behind native_binary's runfiles symlink for clone staging.
+        "_source_binary": attr.label(
+            default = "//oxc/private:transpiler_source",
+            cfg = "exec",
+            allow_single_file = True,
+        ),
+        "_private_tool": attr.label(
+            executable = True,
+            default = "//oxc/private:transpiler_clone_private",
+            cfg = "exec",
+        ),
     },
     toolchains = COPY_FILE_TOOLCHAINS,
 )
@@ -630,6 +677,7 @@ def oxc_transpiler(
         out_dir = "",
         declaration_dir = "",
         cpus = 0,
+        experimental_darwin_clone_private_inline_multi = False,
         emit_js = True,
         emit_dts = False,
         emit_json = False,
@@ -672,6 +720,10 @@ def oxc_transpiler(
             requirement. 0 (default) scales logarithmically with the number of srcs:
             one per decimal digit of the file count, plus one (2 at 3 files, 3 at 10),
             at most 4.
+        experimental_darwin_clone_private_inline_multi: opt into the confined
+            OXC proto worker with inline multi-file outputs (at most 256). Requires
+            verified OXC routing in Bazel and its default-off clone-private worker
+            flag. CPU selection is identical to the one-shot action.
         emit_js: emit JavaScript outputs.
         emit_dts: emit .d.ts declaration outputs.
         emit_json: copy .json srcs into the output layout.
@@ -719,6 +771,7 @@ def oxc_transpiler(
         out_dir = out_dir,
         declaration_dir = declaration_dir,
         cpus = cpus or 0,
+        experimental_darwin_clone_private_inline_multi = experimental_darwin_clone_private_inline_multi,
         emit_js = emit_js,
         emit_dts = emit_dts,
         emit_json = emit_json or False,

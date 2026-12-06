@@ -1,0 +1,22 @@
+"""A single action over 64 generated, independent TypeScript sources."""
+
+load("@aspect_rules_oxc//oxc:defs.bzl", "oxc_transpiler")
+
+config_setting(
+    name = "worker",
+    define_values = {"oxc_clone_private_perf": "worker"},
+)
+
+oxc_transpiler(
+    name = "bench",
+    srcs = glob(["src/*.ts"]),
+    declaration_maps = True,
+    emit_dts = True,
+    experimental_darwin_clone_private_inline_multi = select({
+        ":worker": True,
+        "//conditions:default": False,
+    }),
+    out_dir = "dist",
+    root_dir = "src",
+    source_maps = True,
+)
