@@ -17,10 +17,15 @@ use oxc::transformer::{
     CompilerAssumptions, DecoratorOptions, EnvOptions, HelperLoaderOptions, JsxOptions, JsxRuntime,
     Module, RewriteExtensionsMode, TransformOptions, Transformer, TypeScriptOptions,
 };
+use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 #[derive(Default)]
@@ -56,12 +61,44 @@ struct Entry {
     dts_out: Option<String>,
 }
 
+const PRIVATE_INPUT_ROOT: &str = "../../inputs";
+
+fn worker_input_root(args: &[String]) -> Result<Option<&'static Path>, &'static str> {
+    if !args.iter().any(|arg| arg == "--persistent_worker") {
+        return Ok(None);
+    }
+    if args.len() == 2
+        && args[0] == "--private-input-root=../../inputs"
+        && args[1] == "--persistent_worker"
+    {
+        return Ok(Some(Path::new(PRIVATE_INPUT_ROOT)));
+    }
+    Err("worker startup requires --private-input-root=../../inputs --persistent_worker")
+}
+
 fn main() {
-    if let Err(errors) = run(std::env::args().skip(1)) {
-        for error in &errors {
-            eprintln!("{error}");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match worker_input_root(&args) {
+        Ok(Some(root)) => {
+            if let Err(error) =
+                serve_worker(&mut io::stdin().lock(), &mut io::stdout().lock(), root)
+            {
+                eprintln!("error: worker protocol: {error}");
+                std::process::exit(1);
+            }
         }
-        std::process::exit(1);
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+        Ok(None) => {
+            if let Err(errors) = run(args.into_iter()) {
+                for error in &errors {
+                    eprintln!("{error}");
+                }
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -75,14 +112,31 @@ fn required_flag_value(
 }
 
 fn run(args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
+    let args = expand_one_shot_flagfile(args)?;
     let Cli {
         options,
         cpus,
         manifest_path,
         positional,
-    } = parse_args(args)?;
-    let entries = load_entries(&options, manifest_path, positional)?;
+    } = parse_args(args.into_iter())?;
+    let entries = load_entries(&options, manifest_path, positional, None, None)?;
     transpile_and_write_entries(&options, cpus, &entries)
+}
+
+fn expand_one_shot_flagfile(
+    args: impl Iterator<Item = String>,
+) -> Result<Vec<String>, Vec<String>> {
+    let args: Vec<String> = args.collect();
+    if args.len() != 1 || !args[0].starts_with('@') {
+        return Ok(args);
+    }
+    let path = &args[0][1..];
+    let bytes = read_bounded_input(Path::new(path), MAX_MANIFEST_BYTES)
+        .map_err(|e| vec![format!("error: cannot read flagfile {path}: {e}")])?
+        .ok_or_else(|| vec![format!("error: flagfile {path} exceeds 4 MiB")])?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| vec![format!("error: cannot read flagfile {path}: {e}")])?;
+    Ok(content.lines().map(str::to_string).collect())
 }
 
 const SUPPORTED_TARGETS: [&str; 14] = [
@@ -107,6 +161,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Cli, Vec<String>
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => {
+                cli.positional.extend(args);
+                break;
+            }
             "--emit-js" => cli.options.emit_js = true,
             "--emit-dts" => cli.options.emit_dts = true,
             "--source-maps" => cli.options.source_maps = true,
@@ -267,12 +325,17 @@ fn load_entries(
     options: &Options,
     manifest_path: Option<String>,
     positional: Vec<String>,
+    input_root: Option<&Path>,
+    manifest_content: Option<String>,
 ) -> Result<Vec<Entry>, Vec<String>> {
     let entry_width = 1 + options.emit_js as usize + options.emit_dts as usize;
 
     let lines: Vec<String> = if let Some(path) = manifest_path {
-        let content = fs::read_to_string(&path)
-            .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?;
+        let content = match manifest_content {
+            Some(content) => content,
+            None => fs::read_to_string(input_path(input_root, &path))
+                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?,
+        };
         content.lines().map(str::to_string).collect()
     } else {
         positional
@@ -303,6 +366,13 @@ fn load_entries(
     Ok(entries)
 }
 
+fn input_path(root: Option<&Path>, logical_path: &str) -> PathBuf {
+    match root {
+        Some(root) => root.join(logical_path),
+        None => PathBuf::from(logical_path),
+    }
+}
+
 // Keep processing after failures and return errors in manifest order.
 fn transpile_and_write_entries(
     options: &Options,
@@ -318,6 +388,7 @@ fn transpile_and_write_entries(
                     let mut worker = Worker {
                         options,
                         transform_options: &transform_options,
+                        input_root: None,
                         allocator: Allocator::default(),
                     };
                     let mut errors = Vec::new();
@@ -369,44 +440,13 @@ macro_rules! with_source_root {
 struct Worker<'a> {
     options: &'a Options,
     transform_options: &'a TransformOptions,
+    input_root: Option<&'a Path>,
     allocator: Allocator,
 }
 
 impl Worker<'_> {
     fn transpile_and_write_entry(&mut self, entry: &Entry) -> Vec<String> {
-        // Declaration files have nothing to transpile and, matching tsc, are never emitted.
-        if is_declaration_file(&entry.src) {
-            return vec![format!(
-                "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
-                entry.src
-            )];
-        }
-
-        let content = match fs::read_to_string(&entry.src) {
-            Ok(content) => content,
-            Err(e) => return vec![format!("error: cannot read {}: {e}", entry.src)],
-        };
-
-        // sourceRoot makes consumers resolve sources relative to a different base.
-        let map_source = |out: &Option<String>| {
-            if let Some(root_dir) = &self.options.source_root_dir {
-                return path_relative_to(Path::new(&entry.src), root_dir);
-            }
-            out.as_deref()
-                .and_then(|out| Path::new(out).parent())
-                .map(|out_dir| path_relative_to(Path::new(&entry.src), out_dir))
-                .unwrap_or_else(|| PathBuf::from(&entry.src))
-        };
-        let js_map_source = map_source(&entry.js_out);
-        let dts_map_source = map_source(&entry.dts_out);
-        let outputs = match self.transpile_source(
-            &entry.src,
-            &content,
-            entry.js_out.is_some(),
-            entry.dts_out.is_some(),
-            &js_map_source,
-            &dts_map_source,
-        ) {
+        let outputs = match self.transpile_entry(entry) {
             Ok(outputs) => outputs,
             Err(errors) => return errors,
         };
@@ -431,6 +471,55 @@ impl Worker<'_> {
             }
         }
         errors
+    }
+
+    fn transpile_entry(&mut self, entry: &Entry) -> Result<Outputs, Vec<String>> {
+        if is_declaration_file(&entry.src) {
+            return Err(vec![format!(
+                "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
+                entry.src
+            )]);
+        }
+        let content = match fs::read_to_string(input_path(self.input_root, &entry.src)) {
+            Ok(content) => content,
+            Err(e) => return Err(vec![format!("error: cannot read {}: {e}", entry.src)]),
+        };
+        self.transpile_entry_with_content(entry, &content)
+    }
+
+    fn transpile_entry_with_content(
+        &mut self,
+        entry: &Entry,
+        content: &str,
+    ) -> Result<Outputs, Vec<String>> {
+        // Declaration files have nothing to transpile and, matching tsc, are never emitted.
+        if is_declaration_file(&entry.src) {
+            return Err(vec![format!(
+                "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
+                entry.src
+            )]);
+        }
+
+        // sourceRoot makes consumers resolve sources relative to a different base.
+        let map_source = |out: &Option<String>| {
+            if let Some(root_dir) = &self.options.source_root_dir {
+                return path_relative_to(Path::new(&entry.src), root_dir);
+            }
+            out.as_deref()
+                .and_then(|out| Path::new(out).parent())
+                .map(|out_dir| path_relative_to(Path::new(&entry.src), out_dir))
+                .unwrap_or_else(|| PathBuf::from(&entry.src))
+        };
+        let js_map_source = map_source(&entry.js_out);
+        let dts_map_source = map_source(&entry.dts_out);
+        self.transpile_source(
+            &entry.src,
+            content,
+            entry.js_out.is_some(),
+            entry.dts_out.is_some(),
+            &js_map_source,
+            &dts_map_source,
+        )
     }
 
     // Emit declarations before the transformer mutates the shared AST.
@@ -554,6 +643,827 @@ fn write_output(path: &str, code: &str, map: Option<&SourceMapOutput>) -> std::i
         }
     }
     Ok(())
+}
+
+fn render_output(path: &str, code: &str, map: Option<&SourceMapOutput>) -> Vec<u8> {
+    let mut bytes = code.as_bytes().to_vec();
+    if let Some(map) = map {
+        if !code.ends_with('\n') {
+            bytes.push(b'\n');
+        }
+        let url = match map {
+            SourceMapOutput::File(_) => format!(
+                "//# sourceMappingURL={}.map",
+                Path::new(path).file_name().unwrap().to_string_lossy()
+            ),
+            SourceMapOutput::Inline(url) => format!("//# sourceMappingURL={url}"),
+        };
+        bytes.extend_from_slice(url.as_bytes());
+    }
+    bytes
+}
+
+const MAX_WARM_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WARM_MANIFEST_BYTES: usize = 128 * 1024;
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INLINE_BYTES: usize = 1024 * 1024;
+const MAX_OUTPUTS: usize = 256;
+const MAX_WORKER_CPUS: usize = 16;
+
+struct WorkRequest {
+    arguments: Vec<String>,
+    inputs: HashSet<String>,
+    request_id: i32,
+}
+
+fn read_varint(bytes: &[u8], offset: &mut usize) -> Result<u64, String> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes.get(*offset).ok_or("truncated protobuf varint")?;
+        *offset += 1;
+        if shift == 63 && byte > 1 || shift > 63 {
+            return Err("protobuf varint overflow".to_string());
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("protobuf varint overflow".to_string())
+}
+
+fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
+    let mut first = [0];
+    loop {
+        match input.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut length = vec![first[0]];
+    while length.last().unwrap() & 0x80 != 0 {
+        if length.len() == 10 {
+            return Err("protobuf frame length overflow".to_string());
+        }
+        let mut byte = [0];
+        input.read_exact(&mut byte).map_err(|e| e.to_string())?;
+        length.push(byte[0]);
+    }
+    let size = read_varint(&length, &mut 0)?;
+    if size > MAX_REQUEST_BYTES as u64 {
+        return Err("worker request exceeds 64 MiB".to_string());
+    }
+    let mut frame = vec![0; size as usize];
+    input.read_exact(&mut frame).map_err(|e| e.to_string())?;
+    Ok(Some(frame))
+}
+
+fn read_bytes<'a>(frame: &'a [u8], offset: &mut usize) -> Result<&'a [u8], String> {
+    let size = read_varint(frame, offset)?;
+    let end = offset
+        .checked_add(usize::try_from(size).map_err(|_| "protobuf field too large")?)
+        .ok_or("protobuf field too large")?;
+    let bytes = frame.get(*offset..end).ok_or("truncated protobuf bytes")?;
+    *offset = end;
+    Ok(bytes)
+}
+
+fn read_string(frame: &[u8], offset: &mut usize) -> Result<String, String> {
+    std::str::from_utf8(read_bytes(frame, offset)?)
+        .map(str::to_string)
+        .map_err(|_| "invalid UTF-8 protobuf string".to_string())
+}
+
+fn normalized_input_path(path: &str) -> bool {
+    let original = Path::new(path);
+    !path.is_empty()
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && original
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        && original.components().collect::<PathBuf>().to_str() == Some(path)
+}
+
+fn parse_input(frame: &[u8]) -> Result<String, String> {
+    let mut path = None;
+    let mut seen_digest = false;
+    let mut offset = 0;
+    while offset < frame.len() {
+        let key = read_varint(frame, &mut offset)?;
+        match key {
+            10 if path.is_none() => path = Some(read_string(frame, &mut offset)?),
+            18 if !seen_digest => {
+                read_bytes(frame, &mut offset)?; // Digest is opaque; Bazel may leave it empty.
+                seen_digest = true;
+            }
+            10 | 18 => return Err("duplicate Input field".to_string()),
+            _ => return Err(format!("unsupported Input field/wire key {key}")),
+        }
+    }
+    let path = path.ok_or("Input missing path")?;
+    if !normalized_input_path(&path) {
+        return Err(format!("invalid Input path {path:?}"));
+    }
+    Ok(path)
+}
+
+fn parse_request(frame: &[u8]) -> Result<WorkRequest, String> {
+    let mut request = WorkRequest {
+        arguments: Vec::new(),
+        inputs: HashSet::new(),
+        request_id: 0,
+    };
+    let mut seen_id = false;
+    let mut seen_cancel = false;
+    let mut seen_verbosity = false;
+    let mut offset = 0;
+    while offset < frame.len() {
+        let key = read_varint(frame, &mut offset)?;
+        match key {
+            10 => request.arguments.push(read_string(frame, &mut offset)?),
+            18 => {
+                let path = parse_input(read_bytes(frame, &mut offset)?)?;
+                if !request.inputs.insert(path.clone()) {
+                    return Err(format!("duplicate Input path {path:?}"));
+                }
+            }
+            24 if !seen_id => {
+                let raw = read_varint(frame, &mut offset)?;
+                let id = raw as i32;
+                if raw != id as i64 as u64 && raw != id as u32 as u64 {
+                    return Err("request_id is not an int32".to_string());
+                }
+                request.request_id = id;
+                seen_id = true;
+            }
+            24 => return Err("duplicate request_id".to_string()),
+            32 if !seen_cancel => {
+                seen_cancel = true;
+                if read_varint(frame, &mut offset)? != 0 {
+                    return Err("cancel requests are unsupported".to_string());
+                }
+            }
+            32 => return Err("duplicate cancel".to_string()),
+            40 if !seen_verbosity => {
+                seen_verbosity = true;
+                let raw = read_varint(frame, &mut offset)?;
+                let verbosity = raw as i32;
+                if raw != verbosity as i64 as u64 && raw != verbosity as u32 as u64 {
+                    return Err("verbosity is not an int32".to_string());
+                }
+            }
+            40 => return Err("duplicate verbosity".to_string()),
+            _ => return Err(format!("unsupported WorkRequest field/wire key {key}")),
+        }
+    }
+    Ok(request)
+}
+
+fn put_varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn put_bytes(field: u8, bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(field << 3 | 2);
+    put_varint(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
+fn varint_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        len += 1;
+        value >>= 7;
+    }
+    len
+}
+
+const INLINE_OUTPUT_TOO_LARGE: &str = "error: inline_output exceeds 1 MiB";
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerError {
+    Failure(Vec<String>),
+    UnsupportedConfig,
+    OutputTooLarge,
+}
+
+impl From<Vec<String>> for WorkerError {
+    fn from(errors: Vec<String>) -> Self {
+        Self::Failure(errors)
+    }
+}
+
+fn add_inline_output(inline: &mut Vec<u8>, path: &str, content: &[u8]) -> Result<(), Vec<String>> {
+    let entry_len =
+        1 + varint_len(path.len()) + path.len() + 1 + varint_len(content.len()) + content.len();
+    if inline.len() + 1 + varint_len(entry_len) + entry_len > MAX_INLINE_BYTES {
+        return Err(vec![INLINE_OUTPUT_TOO_LARGE.to_string()]);
+    }
+    inline.push(10);
+    put_varint(entry_len as u64, inline);
+    put_bytes(1, path.as_bytes(), inline);
+    put_bytes(2, content, inline);
+    Ok(())
+}
+
+fn reserve_inline_output(
+    buffered: &AtomicUsize,
+    path: &str,
+    content_len: usize,
+) -> Result<(), WorkerError> {
+    let entry_len = path
+        .len()
+        .checked_add(content_len)
+        .and_then(|n| n.checked_add(2 + varint_len(path.len()) + varint_len(content_len)))
+        .ok_or(WorkerError::OutputTooLarge)?;
+    let wire_len = entry_len
+        .checked_add(1 + varint_len(entry_len))
+        .ok_or(WorkerError::OutputTooLarge)?;
+    buffered
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current
+                .checked_add(wire_len)
+                .filter(|&next| next <= MAX_INLINE_BYTES)
+        })
+        .map_err(|_| WorkerError::OutputTooLarge)?;
+    Ok(())
+}
+
+fn rendered_output_len(path: &str, code: &str, map: Option<&SourceMapOutput>) -> Option<usize> {
+    let Some(map) = map else {
+        return Some(code.len());
+    };
+    let url_len = match map {
+        SourceMapOutput::File(_) => Path::new(path).file_name()?.to_string_lossy().len() + 4,
+        SourceMapOutput::Inline(url) => url.len(),
+    };
+    code.len()
+        .checked_add((!code.ends_with('\n')) as usize + b"//# sourceMappingURL=".len())?
+        .checked_add(url_len)
+}
+
+fn validate_worker_outputs(options: &Options, entries: &[Entry]) -> Result<(), Vec<String>> {
+    if entries.len() > MAX_OUTPUTS {
+        return Err(vec![
+            "error: too many worker entries (limit 256)".to_string(),
+        ]);
+    }
+    let mut paths = HashSet::new();
+    for entry in entries {
+        for (out, map) in [
+            (&entry.js_out, options.source_maps),
+            (&entry.dts_out, options.declaration_maps),
+        ] {
+            if let Some(path) = out {
+                let normalized: PathBuf = Path::new(path).components().collect();
+                if path.is_empty()
+                    || path.contains('\\')
+                    || path.contains('\0')
+                    || Path::new(path).is_absolute()
+                    || Path::new(path)
+                        .components()
+                        .any(|part| !matches!(part, Component::Normal(_)))
+                    || normalized.to_str() != Some(path)
+                {
+                    return Err(vec![format!("error: invalid worker output path {path:?}")]);
+                }
+                for declared in [Some(path.clone()), map.then(|| format!("{path}.map"))]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !paths.insert(declared.clone()) {
+                        return Err(vec![format!("error: duplicate worker output {declared:?}")]);
+                    }
+                    if paths.len() > MAX_OUTPUTS {
+                        return Err(vec![
+                            "error: too many worker outputs (limit 256)".to_string(),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_worker_inputs(
+    inputs: &HashSet<String>,
+    manifest: Option<&str>,
+    entries: &[Entry],
+    root: &Path,
+) -> Result<bool, Vec<String>> {
+    if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(vec![format!(
+            "error: worker input root is not a directory {root:?}"
+        )]);
+    }
+    let physical_root = fs::canonicalize(root).map_err(|e| {
+        vec![format!(
+            "error: cannot inspect worker input root {root:?}: {e}"
+        )]
+    })?;
+    let mut linked_leaf = false;
+    for path in manifest
+        .into_iter()
+        .chain(entries.iter().map(|entry| entry.src.as_str()))
+    {
+        if !inputs.contains(path) {
+            return Err(vec![format!("error: undeclared worker input {path:?}")]);
+        }
+        if !normalized_input_path(path) {
+            return Err(vec![format!("error: invalid worker input path {path:?}")]);
+        }
+        let mut current = root.to_path_buf();
+        let full_path = root.join(path);
+        let mut through_symlink = false;
+        for part in Path::new(path).components() {
+            current.push(part);
+            let metadata = fs::symlink_metadata(&current)
+                .map_err(|e| vec![format!("error: cannot inspect worker input {path:?}: {e}")])?;
+            if current != full_path && metadata.file_type().is_symlink() {
+                return Err(vec![format!(
+                    "error: worker input has a symlinked parent {path:?}"
+                )]);
+            }
+            through_symlink |= metadata.file_type().is_symlink();
+            if through_symlink {
+                let resolved = fs::canonicalize(&current).map_err(|e| {
+                    vec![format!("error: cannot inspect worker input {path:?}: {e}")]
+                })?;
+                if !resolved.starts_with(&physical_root) {
+                    return Err(vec![format!(
+                        "error: worker input escapes private root {path:?}"
+                    )]);
+                }
+            }
+            if current == full_path {
+                let regular = if metadata.file_type().is_symlink() {
+                    fs::metadata(&current).is_ok_and(|target| target.is_file())
+                } else {
+                    metadata.is_file()
+                };
+                if !regular {
+                    return Err(vec![format!(
+                        "error: worker input is not a regular file {path:?}"
+                    )]);
+                }
+                linked_leaf |= metadata.file_type().is_symlink();
+            } else {
+                let directory = if metadata.file_type().is_symlink() {
+                    fs::metadata(&current).is_ok_and(|target| target.is_dir())
+                } else {
+                    metadata.is_dir()
+                };
+                if !directory {
+                    return Err(vec![format!(
+                        "error: worker input parent is not a directory {path:?}"
+                    )]);
+                }
+            }
+        }
+    }
+    Ok(linked_leaf)
+}
+
+// A file can grow after metadata preflight. Never hand an unbounded read to the parser.
+fn read_bounded_input(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    read_bounded_file(fs::File::open(path)?, limit)
+}
+
+fn read_bounded_file(file: fs::File, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut content = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut content)?;
+    Ok((content.len() <= limit).then_some(content))
+}
+
+fn open_worker_root(root: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+}
+
+fn check_worker_root(root: &Path, pinned: &fs::File) -> Result<(), Vec<String>> {
+    let original = fs::symlink_metadata(root);
+    let opened = pinned.metadata();
+    if !matches!((original, opened), (Ok(path), Ok(fd))
+        if path.is_dir() && path.dev() == fd.dev() && path.ino() == fd.ino())
+    {
+        return Err(vec![format!(
+            "error: worker input root changed during request {root:?}"
+        )]);
+    }
+    Ok(())
+}
+
+fn open_worker_source(root: &fs::File, path: &str) -> io::Result<fs::File> {
+    if !normalized_input_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid source path",
+        ));
+    }
+    let mut parent: Option<fs::File> = None;
+    let mut components = Path::new(path).components().peekable();
+    while let Some(Component::Normal(part)) = components.next() {
+        let name = CString::new(part.as_bytes()).expect("normalized path has no NUL");
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if components.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
+        let dir_fd = parent.as_ref().map_or(root.as_raw_fd(), AsRawFd::as_raw_fd);
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if components.peek().is_none() {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source is not a regular file",
+                ));
+            }
+            return Ok(file);
+        }
+        parent = Some(file);
+    }
+    unreachable!("normalized source path has at least one component")
+}
+
+fn open_worker_manifest(
+    root: &Path,
+    pinned: &fs::File,
+    path: &str,
+    linked: bool,
+) -> io::Result<fs::File> {
+    if !linked {
+        return open_worker_source(pinned, path);
+    }
+    // Leaf symlinks receive a clone-private fallback, but their contents must still be
+    // validated. Resolve their target only to obtain a relative name; open it via the
+    // pinned root with nofollow on every component.
+    let physical_root = fs::canonicalize(root)?;
+    let target = fs::canonicalize(root.join(path))?;
+    let relative = target.strip_prefix(physical_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "manifest escapes private root",
+        )
+    })?;
+    open_worker_source(
+        pinned,
+        relative.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid manifest target path")
+        })?,
+    )
+}
+
+fn preflight_source_sizes(entries: &[Entry], root: &fs::File) -> Result<bool, Vec<String>> {
+    let mut total = 0u64;
+    let mut oversized = false;
+    for entry in entries {
+        let size = open_worker_source(root, &entry.src)
+            .and_then(|file| file.metadata())
+            .map_err(|e| {
+                vec![format!(
+                    "error: cannot inspect worker input {:?}: {e}",
+                    entry.src
+                )]
+            })?
+            .len();
+        total = total.saturating_add(size);
+        oversized |= size > MAX_SOURCE_BYTES as u64 || total > MAX_INPUT_BYTES as u64;
+    }
+    Ok(oversized)
+}
+
+fn worker_request_with_size(
+    request: WorkRequest,
+    input_root: &Path,
+    frame_size: usize,
+) -> Result<Vec<u8>, WorkerError> {
+    // Bazel's multiline manifest paramfile is an argument to --manifest, not a flagfile
+    // containing CLI options. Only unwrap that argument; parse all other flags as usual.
+    let mut arguments = request.arguments;
+    for i in 1..arguments.len() {
+        if arguments[i - 1] == "--manifest" && arguments[i].starts_with('@') {
+            if arguments[i].len() == 1 {
+                return Err(WorkerError::Failure(vec![
+                    "error: --manifest requires a file path".to_string(),
+                ]));
+            }
+            arguments[i].remove(0);
+        }
+    }
+    let Cli {
+        options,
+        cpus,
+        manifest_path,
+        positional,
+    } = parse_args(arguments.into_iter())?;
+    let input_dir = open_worker_root(input_root).map_err(|e| {
+        vec![format!(
+            "error: cannot open worker input root {input_root:?}: {e}"
+        )]
+    })?;
+    check_worker_root(input_root, &input_dir)?;
+    let result = (|| {
+        let linked_manifest = if let Some(path) = manifest_path.as_deref() {
+            validate_worker_inputs(&request.inputs, Some(path), &[], input_root)?
+        } else {
+            false
+        };
+        check_worker_root(input_root, &input_dir)?;
+        let mut large_manifest = false;
+        let manifest_content = if let Some(path) = manifest_path.as_deref() {
+            let file = open_worker_manifest(input_root, &input_dir, path, linked_manifest)
+                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?;
+            let size = file
+                .metadata()
+                .map_err(|e| vec![format!("error: cannot inspect manifest {path}: {e}")])?
+                .len();
+            if size > MAX_MANIFEST_BYTES as u64 {
+                return Err(WorkerError::Failure(vec![format!(
+                    "error: manifest {path} exceeds 4 MiB validation limit"
+                )]));
+            }
+            let bytes = read_bounded_file(file, MAX_MANIFEST_BYTES)
+                .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?
+                .ok_or_else(|| {
+                    WorkerError::Failure(vec![format!(
+                        "error: manifest {path} exceeds 4 MiB validation limit"
+                    )])
+                })?;
+            large_manifest = bytes.len() > MAX_WARM_MANIFEST_BYTES;
+            Some(
+                String::from_utf8(bytes)
+                    .map_err(|e| vec![format!("error: cannot read manifest {path}: {e}")])?,
+            )
+        } else {
+            None
+        };
+        check_worker_root(input_root, &input_dir)?;
+        let entries = load_entries(
+            &options,
+            manifest_path,
+            positional,
+            Some(input_root),
+            manifest_content,
+        )?;
+        let linked_source = validate_worker_inputs(&request.inputs, None, &entries, input_root)?;
+        check_worker_root(input_root, &input_dir)?;
+        validate_worker_outputs(&options, &entries)?;
+        if let Some(entry) = entries.iter().find(|entry| is_declaration_file(&entry.src)) {
+            return Err(WorkerError::Failure(vec![format!(
+                "error: declaration file \"{}\" produces no outputs and cannot be a transpile entry",
+                entry.src
+            )]));
+        }
+        if linked_manifest || linked_source {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        let large_sources = preflight_source_sizes(&entries, &input_dir)?;
+        check_worker_root(input_root, &input_dir)?;
+        if cpus > MAX_WORKER_CPUS
+            || frame_size > MAX_WARM_REQUEST_BYTES
+            || large_manifest
+            || large_sources
+        {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        let transform_options = build_transform_options(&options);
+        let next = AtomicUsize::new(0);
+        let buffered = AtomicUsize::new(0);
+        let too_large = AtomicBool::new(false);
+        let source_grew = AtomicBool::new(false);
+        let results: Vec<_> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..cpus.min(entries.len()))
+                .map(|_| {
+                    let next = &next;
+                    let entries = &entries;
+                    let options = &options;
+                    let transform_options = &transform_options;
+                    let input_root = input_root;
+                    let input_dir = &input_dir;
+                    let buffered = &buffered;
+                    let too_large = &too_large;
+                    let source_grew = &source_grew;
+                    scope.spawn(move || {
+                        let mut worker = Worker {
+                            options,
+                            transform_options,
+                            input_root: Some(input_root),
+                            allocator: Allocator::default(),
+                        };
+                        let mut results = Vec::new();
+                        loop {
+                            if too_large.load(Ordering::Relaxed)
+                                || source_grew.load(Ordering::Relaxed)
+                            {
+                                return results;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(entry) = entries.get(i) else {
+                                return results;
+                            };
+                            let result =
+                                worker_inline_entry(&mut worker, entry, buffered, input_dir);
+                            if matches!(result, Err(WorkerError::OutputTooLarge)) {
+                                too_large.store(true, Ordering::Relaxed);
+                                return results;
+                            }
+                            if matches!(result, Err(WorkerError::UnsupportedConfig)) {
+                                source_grew.store(true, Ordering::Relaxed);
+                                return results;
+                            }
+                            results.push((i, result));
+                        }
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        if source_grew.load(Ordering::Relaxed) {
+            return Err(WorkerError::UnsupportedConfig);
+        }
+        if too_large.load(Ordering::Relaxed) {
+            return Err(WorkerError::OutputTooLarge);
+        }
+        let mut results = results;
+        results.sort_by_key(|(i, _)| *i);
+        let mut inline = Vec::new();
+        let mut errors = Vec::new();
+        for (_, result) in results {
+            match result {
+                Ok(outputs) => {
+                    for (path, bytes) in outputs {
+                        add_inline_output(&mut inline, &path, &bytes)
+                            .map_err(|_| WorkerError::OutputTooLarge)?;
+                    }
+                }
+                Err(WorkerError::Failure(e)) => errors.extend(e),
+                Err(other) => return Err(other),
+            }
+        }
+        if errors.is_empty() {
+            Ok(inline)
+        } else {
+            Err(WorkerError::Failure(errors))
+        }
+    })();
+    check_worker_root(input_root, &input_dir)?;
+    result
+}
+
+fn worker_inline_entry(
+    worker: &mut Worker<'_>,
+    entry: &Entry,
+    buffered: &AtomicUsize,
+    input_dir: &fs::File,
+) -> Result<Vec<(String, Vec<u8>)>, WorkerError> {
+    let bytes = read_bounded_file(
+        open_worker_source(input_dir, &entry.src)
+            .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?,
+        MAX_SOURCE_BYTES,
+    )
+    .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?
+    .ok_or(WorkerError::UnsupportedConfig)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| vec![format!("error: cannot read {}: {e}", entry.src)])?;
+    let outputs = worker.transpile_entry_with_content(entry, &content)?;
+    let mut files = Vec::new();
+    if let (Some(path), Some(code)) = (&entry.js_out, outputs.js_code) {
+        let map = outputs.js_map.map(|map| {
+            if worker.options.inline_source_maps {
+                SourceMapOutput::Inline(map)
+            } else {
+                SourceMapOutput::File(map)
+            }
+        });
+        reserve_inline_output(
+            buffered,
+            path,
+            rendered_output_len(path, &code, map.as_ref()).ok_or(WorkerError::OutputTooLarge)?,
+        )?;
+        files.push((path.clone(), render_output(path, &code, map.as_ref())));
+        if let Some(SourceMapOutput::File(map)) = map {
+            reserve_inline_output(buffered, &format!("{path}.map"), map.len())?;
+            files.push((format!("{path}.map"), map.into_bytes()));
+        }
+    }
+    if let (Some(path), Some(code)) = (&entry.dts_out, outputs.dts_code) {
+        let map = outputs.dts_map.map(SourceMapOutput::File);
+        reserve_inline_output(
+            buffered,
+            path,
+            rendered_output_len(path, &code, map.as_ref()).ok_or(WorkerError::OutputTooLarge)?,
+        )?;
+        files.push((path.clone(), render_output(path, &code, map.as_ref())));
+        if let Some(SourceMapOutput::File(map)) = map {
+            reserve_inline_output(buffered, &format!("{path}.map"), map.len())?;
+            files.push((format!("{path}.map"), map.into_bytes()));
+        }
+    }
+    Ok(files)
+}
+
+fn serve_worker(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    input_root: &Path,
+) -> Result<(), String> {
+    while let Some(frame) = read_frame(input)? {
+        let request = parse_request(&frame)?;
+        let request_id = request.request_id;
+        let result = worker_request_with_size(request, input_root, frame.len());
+        let fallback_reason = match &result {
+            Err(WorkerError::UnsupportedConfig) => Some(1),
+            Err(WorkerError::OutputTooLarge) => Some(2),
+            _ => None,
+        };
+        let mut response = Vec::new();
+        response.push(8); // WorkResponse.exit_code
+        put_varint(
+            if fallback_reason.is_some() {
+                125
+            } else if result.is_ok() {
+                0
+            } else {
+                1
+            },
+            &mut response,
+        );
+        if let Err(WorkerError::Failure(errors)) = &result {
+            put_bytes(2, bounded_failure_text(errors).as_bytes(), &mut response);
+        }
+        response.push(24); // WorkResponse.request_id
+        put_varint(request_id as i64 as u64, &mut response);
+        if let Some(reason) = fallback_reason {
+            response.push(48); // WorkResponse.clone_private_fallback_reason
+            put_varint(reason, &mut response); // UNSUPPORTED_CONFIG or OUTPUT_TOO_LARGE
+        }
+        if let Ok(inline) = result {
+            put_bytes(5, &inline, &mut response);
+        }
+        let mut prefix = Vec::new();
+        put_varint(response.len() as u64, &mut prefix);
+        output.write_all(&prefix).map_err(|e| e.to_string())?;
+        output.write_all(&response).map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn bounded_failure_text(errors: &[String]) -> String {
+    // Leave room for the WorkResponse fields (including a negative request_id).
+    const LIMIT: usize = MAX_INLINE_BYTES - 32;
+    const TRUNCATED: &str = "... [truncated]\n";
+    if errors.is_empty() {
+        return "\n".to_string();
+    }
+    let mut text = String::new();
+    for error in errors {
+        let remaining = LIMIT - text.len();
+        if error.len() + 1 <= remaining {
+            text.push_str(error);
+            text.push('\n');
+        } else {
+            if remaining < TRUNCATED.len() {
+                let mut end = LIMIT - TRUNCATED.len();
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            let available = remaining.saturating_sub(TRUNCATED.len());
+            let mut end = available.min(error.len());
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&error[..end]);
+            text.push_str(TRUNCATED);
+            break;
+        }
+    }
+    text
 }
 
 // Both paths are relative to the same root, or both are absolute.
@@ -752,6 +1662,1234 @@ fn check_diagnostics(
 mod tests {
     use super::*;
 
+    fn fields(bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let mut offset = 0;
+        let mut result = Vec::new();
+        while offset < bytes.len() {
+            let key = read_varint(bytes, &mut offset).unwrap();
+            let value = if key & 7 == 2 {
+                let size = read_varint(bytes, &mut offset).unwrap() as usize;
+                let value = bytes[offset..offset + size].to_vec();
+                offset += size;
+                value
+            } else {
+                assert_eq!(key & 7, 0);
+                let value = read_varint(bytes, &mut offset).unwrap();
+                value.to_le_bytes().to_vec()
+            };
+            result.push((key >> 3, value));
+        }
+        result
+    }
+
+    fn request(id: i32, args: &[&str], inputs: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for arg in args {
+            put_bytes(1, arg.as_bytes(), &mut bytes);
+        }
+        for input in inputs {
+            let mut entry = Vec::new();
+            put_bytes(1, input.as_bytes(), &mut entry);
+            put_bytes(2, b"digest", &mut entry);
+            put_bytes(2, &entry, &mut bytes);
+        }
+        bytes.push(24);
+        put_varint(id as i64 as u64, &mut bytes);
+        bytes
+    }
+
+    fn worker_args(args: Vec<String>, inputs: &[&str]) -> Result<Vec<u8>, WorkerError> {
+        worker_request_with_size(
+            WorkRequest {
+                arguments: args,
+                inputs: inputs.iter().map(|input| input.to_string()).collect(),
+                request_id: 0,
+            },
+            Path::new("."),
+            0,
+        )
+    }
+
+    fn worker_failure(args: Vec<String>, inputs: &[&str]) -> Vec<String> {
+        match worker_args(args, inputs) {
+            Err(WorkerError::Failure(errors)) => errors,
+            other => panic!("expected nonfallback error, got {other:?}"),
+        }
+    }
+
+    fn framed(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        put_varint(bytes.len() as u64, &mut frame);
+        frame.extend_from_slice(bytes);
+        frame
+    }
+
+    fn padded_request(id: i32, args: &[&str], inputs: &[&str]) -> Vec<u8> {
+        let mut bytes = request(id, args, inputs);
+        let mut padding = Vec::new();
+        put_bytes(1, b"unused.ts", &mut padding);
+        put_bytes(2, &vec![0; MAX_WARM_REQUEST_BYTES], &mut padding);
+        put_bytes(2, &padding, &mut bytes);
+        assert!(bytes.len() > MAX_WARM_REQUEST_BYTES);
+        bytes
+    }
+
+    fn responses(mut bytes: &[u8]) -> Vec<Vec<(u64, Vec<u8>)>> {
+        let mut result = Vec::new();
+        while let Some(frame) = read_frame(&mut bytes).unwrap() {
+            result.push(fields(&frame));
+        }
+        result
+    }
+
+    fn inline_files(response: &[(u64, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+        let inline = &response.iter().find(|(field, _)| *field == 5).unwrap().1;
+        fields(inline)
+            .into_iter()
+            .map(|(field, entry)| {
+                assert_eq!(field, 1);
+                let entry = fields(&entry);
+                assert_eq!(entry.len(), 2);
+                assert_eq!((entry[0].0, entry[1].0), (1, 2));
+                (
+                    String::from_utf8(entry[0].1.clone()).unwrap(),
+                    entry[1].1.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_fallback(reply: &[(u64, Vec<u8>)], request_id: u64, reason: u64) {
+        assert_eq!(
+            reply.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+            [1, 3, 6]
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[0].1.clone().try_into().unwrap()),
+            125
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[1].1.clone().try_into().unwrap()),
+            request_id
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[2].1.clone().try_into().unwrap()),
+            reason
+        );
+    }
+
+    fn assert_failure(reply: &[(u64, Vec<u8>)], request_id: u64) {
+        assert_eq!(
+            reply.iter().map(|(field, _)| *field).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[0].1.clone().try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[2].1.clone().try_into().unwrap()),
+            request_id
+        );
+    }
+
+    #[test]
+    fn worker_startup_requires_fixed_relative_input_root() {
+        let args = [
+            "--private-input-root=../../inputs".to_string(),
+            "--persistent_worker".to_string(),
+        ];
+        assert_eq!(
+            worker_input_root(&args).unwrap(),
+            Some(Path::new(PRIVATE_INPUT_ROOT))
+        );
+        for args in [
+            vec!["--persistent_worker"],
+            vec!["--private-input-root=/tmp/inputs", "--persistent_worker"],
+            vec!["--private-input-root=../inputs", "--persistent_worker"],
+            vec!["--persistent_worker", "--private-input-root=../../inputs"],
+        ] {
+            assert!(
+                worker_input_root(&args.into_iter().map(str::to_string).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        assert!(
+            worker_input_root(&["--emit-js".to_string()])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn worker_resolves_replaced_input_directory_for_each_frame() {
+        let dir = worker_test_dir("worker_swap");
+        fs::create_dir_all(dir.0.join("execroot/_main")).unwrap();
+        fs::create_dir_all(dir.0.join("inputs/pkg")).unwrap();
+        fs::write(
+            dir.0.join("inputs/pkg/a.ts"),
+            "export const first: number = 1;\n",
+        )
+        .unwrap();
+        let first_out = dir.0.join("out/first.js");
+        let second_out = dir.0.join("out/second.js");
+        fs::write(
+            dir.0.join("inputs/manifest.txt"),
+            format!("pkg/a.ts\n{}\n", first_out.display()),
+        )
+        .unwrap();
+
+        struct SwappingReader {
+            first: io::Cursor<Vec<u8>>,
+            second: io::Cursor<Vec<u8>>,
+            dir: PathBuf,
+            second_manifest: String,
+            swapped: bool,
+        }
+
+        impl Read for SwappingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = self.first.read(buf)?;
+                if count != 0 {
+                    return Ok(count);
+                }
+                if !self.swapped {
+                    fs::rename(self.dir.join("inputs"), self.dir.join("previous-inputs"))?;
+                    fs::create_dir_all(self.dir.join("inputs/pkg"))?;
+                    fs::write(
+                        self.dir.join("inputs/pkg/a.ts"),
+                        "export const second: number = 2;\n",
+                    )?;
+                    fs::write(self.dir.join("inputs/manifest.txt"), &self.second_manifest)?;
+                    self.swapped = true;
+                }
+                self.second.read(buf)
+            }
+        }
+
+        let args = ["--emit-js", "--source-maps", "--manifest", "@manifest.txt"];
+        let inputs = ["pkg/a.ts", "manifest.txt"];
+        let mut input = SwappingReader {
+            first: io::Cursor::new(framed(&request(1, &args, &inputs))),
+            second: io::Cursor::new(framed(&request(2, &args, &inputs))),
+            dir: dir.0.clone(),
+            second_manifest: format!("pkg/a.ts\n{}\n", second_out.display()),
+            swapped: false,
+        };
+        let root = dir.0.join("execroot/_main").join(PRIVATE_INPUT_ROOT);
+        let mut output = Vec::new();
+        serve_worker(&mut input, &mut output, &root).unwrap();
+        assert!(input.swapped);
+        let replies = responses(&output);
+        assert_eq!(replies.len(), 2);
+        for (index, reply) in replies.iter().enumerate() {
+            let (expected, path) = if index == 0 {
+                ("first = 1", &first_out)
+            } else {
+                ("second = 2", &second_out)
+            };
+            assert_eq!(
+                u64::from_le_bytes(reply[0].1.clone().try_into().unwrap()),
+                0
+            );
+            assert_eq!(
+                u64::from_le_bytes(reply[1].1.clone().try_into().unwrap()),
+                (index + 1) as u64
+            );
+            let files = inline_files(reply);
+            assert_eq!(files.len(), 2);
+            assert_eq!(&files[0].0, path.to_str().unwrap());
+            assert!(String::from_utf8_lossy(&files[0].1).contains(expected));
+            let map = String::from_utf8_lossy(&files[1].1);
+            let logical_source = path_relative_to(Path::new("pkg/a.ts"), path.parent().unwrap());
+            assert!(
+                map.contains(&format!("\"sources\":[\"{}\"]", logical_source.display())),
+                "{map}"
+            );
+            assert!(!map.contains("inputs/pkg/a.ts"), "{map}");
+            assert!(!path.exists(), "worker published {path:?}");
+            assert!(!path.with_extension("js.map").exists());
+        }
+    }
+
+    #[test]
+    fn worker_rejects_malformed_frames_and_request_fields() {
+        let mut unknown = request(1, &["--emit-js"], &[]);
+        unknown.extend_from_slice(&[56, 1]); // unsupported field 7
+        let mut duplicate = request(1, &[], &[]);
+        duplicate.extend_from_slice(&[24, 2]);
+        let mut bad_input = Vec::new();
+        put_bytes(1, b"a.ts", &mut bad_input);
+        put_bytes(3, b"unknown", &mut bad_input);
+        let mut bad_input_request = Vec::new();
+        put_bytes(2, &bad_input, &mut bad_input_request);
+        let duplicate_input = request(1, &[], &["a.ts", "a.ts"]);
+        let mut duplicate_digest = Vec::new();
+        put_bytes(1, b"a.ts", &mut duplicate_digest);
+        put_bytes(2, b"a", &mut duplicate_digest);
+        put_bytes(2, b"b", &mut duplicate_digest);
+        let mut duplicate_digest_request = Vec::new();
+        put_bytes(2, &duplicate_digest, &mut duplicate_digest_request);
+        for bytes in [
+            vec![0x80],
+            vec![5, 10, 1],
+            framed(&[10, 4, b'a']),
+            framed(&[10, 1, 0xff]),
+            framed(&[0]),
+            framed(&unknown),
+            framed(&duplicate),
+            framed(&[24, 0x80]),
+            framed(&[24, 0x80, 0x80, 0x80, 0x80, 0x10]),
+            framed(&[10, 0x80]),
+            framed(&[32, 1]),                            // nonzero cancel
+            framed(&[40, 0x80]),                         // truncated verbosity
+            framed(&[40, 0x80, 0x80, 0x80, 0x80, 0x10]), // verbosity outside int32
+            framed(&[40, 0, 40, 1]),                     // duplicate verbosity
+            framed(&[42, 0]),                            // wrong verbosity wire type
+            framed(&[50, 0]),                            // sandbox_dir unsupported even when empty
+            framed(&[18, 0]),                            // missing Input path
+            framed(&bad_input_request),
+            framed(&duplicate_input),
+            framed(&duplicate_digest_request),
+            framed(&request(1, &[], &["../escape.ts"])),
+            framed(&request(1, &[], &["/absolute/a.ts"])),
+        ] {
+            let mut output = Vec::new();
+            assert!(
+                serve_worker(&mut bytes.as_slice(), &mut output, Path::new(".")).is_err(),
+                "{bytes:?}"
+            );
+            assert!(output.is_empty());
+        }
+        assert!(read_frame(&mut [0x80, 0x80, 0x80, 0x01].as_slice()).is_err());
+        let mut zero_controls = request(5, &["--emit-js"], &["pkg/a.ts"]);
+        zero_controls.extend_from_slice(&[32, 0, 40, 0]);
+        let parsed = parse_request(&zero_controls).unwrap();
+        assert_eq!(parsed.request_id, 5);
+        assert!(parsed.inputs.contains("pkg/a.ts"));
+    }
+
+    #[test]
+    fn worker_retries_only_fully_validated_large_frames() {
+        let dir = worker_test_dir("large_frame");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(root.join("types.d.ts"), "export declare const a: number;\n").unwrap();
+        let valid = padded_request(101, &["--emit-js", "a.ts", "out/a.js"], &["a.ts"]);
+        let mut output = Vec::new();
+        serve_worker(&mut framed(&valid).as_slice(), &mut output, &root).unwrap();
+        assert_fallback(&responses(&output)[0], 101, 1);
+
+        let mut malformed = valid;
+        malformed.extend([24, 101]); // Duplicate request_id after an otherwise valid frame.
+        let mut output = Vec::new();
+        assert!(serve_worker(&mut framed(&malformed).as_slice(), &mut output, &root).is_err());
+        assert!(output.is_empty());
+
+        for (id, args, declared) in [
+            (102, vec!["--emit-js", "a.ts", "../bad.js"], vec!["a.ts"]),
+            (
+                103,
+                vec!["--emit-js", "missing.ts", "out/a.js"],
+                vec!["a.ts"],
+            ),
+            (
+                110,
+                vec!["--emit-js", "types.d.ts", "out/a.js"],
+                vec!["types.d.ts"],
+            ),
+        ] {
+            let frame = padded_request(id, &args, &declared);
+            let mut output = Vec::new();
+            serve_worker(&mut framed(&frame).as_slice(), &mut output, &root).unwrap();
+            assert_failure(&responses(&output)[0], id as u64);
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside.ts", root.join("escape.ts")).unwrap();
+            let frame =
+                padded_request(104, &["--emit-js", "escape.ts", "out/a.js"], &["escape.ts"]);
+            let mut output = Vec::new();
+            serve_worker(&mut framed(&frame).as_slice(), &mut output, &root).unwrap();
+            assert_failure(&responses(&output)[0], 104);
+        }
+
+        let mut prefix = Vec::new();
+        put_varint(MAX_REQUEST_BYTES as u64 + 1, &mut prefix);
+        assert!(read_frame(&mut prefix.as_slice()).is_err());
+    }
+
+    #[test]
+    fn worker_preflights_source_and_manifest_bytes() {
+        let dir = worker_test_dir("input_limits");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        let source = root.join("big.ts");
+        fs::File::create(&source)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        let mut input = framed(&request(
+            105,
+            &["--emit-js", "big.ts", "out/a.js"],
+            &["big.ts"],
+        ));
+
+        let mut manifest = String::new();
+        let part = "x".repeat(180);
+        for i in 0..256 {
+            manifest.push_str(&format!("a.ts\nout/{i}/{part}/{part}/{part}.js\n"));
+        }
+        assert!(manifest.len() > MAX_WARM_MANIFEST_BYTES);
+        assert!(manifest.len() < MAX_MANIFEST_BYTES);
+        fs::write(root.join("manifest.txt"), manifest).unwrap();
+        input.extend(framed(&request(
+            106,
+            &["--emit-js", "a.ts", "out/a.js"],
+            &["a.ts"],
+        )));
+        input.extend(framed(&request(
+            107,
+            &["--emit-js", "--manifest", "@manifest.txt"],
+            &["manifest.txt", "a.ts"],
+        )));
+
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, &root).unwrap();
+        let replies = responses(&output);
+        assert_fallback(&replies[0], 105, 1);
+        assert_eq!(inline_files(&replies[1]).len(), 1);
+        assert_fallback(&replies[2], 107, 1);
+
+        fs::File::create(root.join("unvalidated.txt"))
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES as u64 + 1)
+            .unwrap();
+        let frame = request(
+            108,
+            &["--emit-js", "--manifest", "@unvalidated.txt"],
+            &["unvalidated.txt"],
+        );
+        let mut output = Vec::new();
+        serve_worker(&mut framed(&frame).as_slice(), &mut output, &root).unwrap();
+        assert_failure(&responses(&output)[0], 108);
+
+        // A manifest past the warm threshold still cannot hide an undeclared source.
+        let mut unsafe_manifest = fs::read_to_string(root.join("manifest.txt")).unwrap();
+        unsafe_manifest.push_str("missing.ts\nout/unsafe.js\n");
+        fs::write(root.join("unsafe.txt"), unsafe_manifest).unwrap();
+        let frame = request(
+            109,
+            &["--emit-js", "--manifest", "@unsafe.txt"],
+            &["unsafe.txt", "a.ts"],
+        );
+        let mut output = Vec::new();
+        serve_worker(&mut framed(&frame).as_slice(), &mut output, &root).unwrap();
+        assert_failure(&responses(&output)[0], 109);
+    }
+
+    #[test]
+    fn bounded_reread_stops_growth_under_concurrent_workers() {
+        let dir = worker_test_dir("input_growth");
+        let source = dir.0.join("a.ts");
+        fs::write(&source, "export const a = 1;\n").unwrap();
+        let entries = [Entry {
+            src: "a.ts".into(),
+            js_out: Some("out/a.js".into()),
+            dts_out: None,
+        }];
+        assert!(!preflight_source_sizes(&entries, &open_worker_root(&dir.0).unwrap()).unwrap());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                let source = &source;
+                scope.spawn(move || {
+                    assert!(
+                        read_bounded_input(source, MAX_SOURCE_BYTES)
+                            .unwrap()
+                            .is_none()
+                    );
+                });
+            }
+        });
+        let options = js_options();
+        let transforms = build_transform_options(&options);
+        let mut worker = Worker {
+            options: &options,
+            transform_options: &transforms,
+            input_root: Some(&dir.0),
+            allocator: Allocator::default(),
+        };
+        assert_eq!(
+            worker_inline_entry(
+                &mut worker,
+                &entries[0],
+                &AtomicUsize::new(0),
+                &open_worker_root(&dir.0).unwrap(),
+            ),
+            Err(WorkerError::UnsupportedConfig)
+        );
+
+        let many = (0..5)
+            .map(|i| {
+                let src = format!("aggregate-{i}.ts");
+                fs::File::create(dir.0.join(&src))
+                    .unwrap()
+                    .set_len(900_000)
+                    .unwrap();
+                Entry {
+                    src,
+                    js_out: None,
+                    dts_out: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(many.iter().all(|entry| {
+            fs::metadata(dir.0.join(&entry.src)).unwrap().len() < MAX_SOURCE_BYTES as u64
+        }));
+        assert!(preflight_source_sizes(&many, &open_worker_root(&dir.0).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn worker_responds_to_verbose_requests() {
+        let dir = worker_test_dir("worker_verbosity");
+        let src = write_file(&dir.0, "a.ts", "export const x: number = 1;\n");
+        let src = src.to_str().unwrap();
+        let mut input = Vec::new();
+        for (id, verbosity) in [(71, 10), (72, -1)] {
+            let mut work = request(id, &["--emit-js", src, "verbose/a.js"], &[src]);
+            work.push(40); // WorkRequest.verbosity
+            put_varint(verbosity as i64 as u64, &mut work);
+            input.extend(framed(&work));
+        }
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, Path::new(".")).unwrap();
+        let replies = responses(&output);
+        assert_eq!(replies.len(), 2);
+        for (reply, id) in replies.iter().zip([71, 72]) {
+            assert_eq!(
+                u64::from_le_bytes(reply[0].1.clone().try_into().unwrap()),
+                0
+            );
+            assert_eq!(
+                u64::from_le_bytes(reply[1].1.clone().try_into().unwrap()),
+                id
+            );
+            let files = inline_files(reply);
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].0, "verbose/a.js");
+            assert!(String::from_utf8_lossy(&files[0].1).contains("export const x = 1"));
+        }
+    }
+
+    #[test]
+    fn worker_requests_contained_retry_for_large_source() {
+        let dir = worker_test_dir("worker_large_output");
+        let source = format!(
+            "export const blob: string = \"{}\";\n",
+            "a".repeat(MAX_INLINE_BYTES)
+        );
+        let src = write_file(&dir.0, "a.ts", &source);
+        let src = src.to_str().unwrap();
+        let input = framed(&request(73, &["--emit-js", src, "large/a.js"], &[src]));
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, Path::new(".")).unwrap();
+        let replies = responses(&output);
+        assert_eq!(replies.len(), 1);
+        let reply = &replies[0];
+        assert_fallback(reply, 73, 1);
+        assert!(!Path::new("large/a.js").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_only_retries_contained_declared_symlinks_and_valid_high_cpu_requests() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("unsupported_config");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const value: number = 1;\n").unwrap();
+        symlink("a.ts", root.join("alias.ts")).unwrap();
+        fs::write(root.join("manifest.txt"), "a.ts\nresults/a.js\n").unwrap();
+        symlink("manifest.txt", root.join("alias-manifest.txt")).unwrap();
+
+        let cases: &[(i32, &[&str], &[&str])] = &[
+            (
+                81,
+                &["--emit-js", "alias.ts", "results/a.js"],
+                &["alias.ts"],
+            ),
+            (
+                82,
+                &["--emit-js", "--manifest", "@alias-manifest.txt"],
+                &["alias-manifest.txt", "a.ts"],
+            ),
+            (
+                83,
+                &["--emit-js", "--cpus", "17", "a.ts", "results/a.js"],
+                &["a.ts"],
+            ),
+        ];
+        let mut input = Vec::new();
+        for (id, args, declared) in cases {
+            input.extend(framed(&request(*id, args, declared)));
+        }
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, &root).unwrap();
+        let replies = responses(&output);
+        assert_eq!(replies.len(), cases.len());
+        for (reply, (id, _, _)) in replies.iter().zip(cases) {
+            assert_fallback(reply, *id as u64, 1);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_does_not_retry_undeclared_traversing_or_escaping_inputs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("unsafe_fallback");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const value: number = 1;\n").unwrap();
+        fs::write(dir.0.join("outside.ts"), "export const outside = 1;\n").unwrap();
+        fs::write(dir.0.join("outside-manifest.txt"), "a.ts\nresults/a.js\n").unwrap();
+        symlink("../outside.ts", root.join("escape.ts")).unwrap();
+        symlink("../outside-manifest.txt", root.join("escape-manifest.txt")).unwrap();
+        symlink("..", root.join("outside-dir")).unwrap();
+        symlink("missing.ts", root.join("dangling.ts")).unwrap();
+        fs::create_dir(root.join("actual-dir")).unwrap();
+        fs::write(root.join("actual-dir/a.ts"), "export const hidden = 1;\n").unwrap();
+        symlink("actual-dir", root.join("alias-dir")).unwrap();
+        fs::write(
+            root.join("bad-manifest.txt"),
+            "../outside.ts\nresults/a.js\n",
+        )
+        .unwrap();
+
+        let cases: &[(i32, &[&str], &[&str])] = &[
+            (84, &["--emit-js", "a.ts", "results/a.js"], &[]),
+            (
+                86,
+                &["--emit-js", "escape.ts", "results/a.js"],
+                &["escape.ts"],
+            ),
+            (
+                87,
+                &["--emit-js", "outside-dir/outside.ts", "results/a.js"],
+                &["outside-dir/outside.ts"],
+            ),
+            (
+                88,
+                &["--emit-js", "dangling.ts", "results/a.js"],
+                &["dangling.ts"],
+            ),
+            (
+                89,
+                &["--emit-js", "--cpus", "17", "a.ts", "../bad.js"],
+                &["a.ts"],
+            ),
+            (
+                90,
+                &["--emit-js", "--manifest", "@bad-manifest.txt"],
+                &["bad-manifest.txt"],
+            ),
+            (
+                91,
+                &["--emit-js", "--manifest", "@escape-manifest.txt"],
+                &["escape-manifest.txt", "a.ts"],
+            ),
+            (
+                92,
+                &["--emit-js", "alias-dir/a.ts", "results/a.js"],
+                &["alias-dir/a.ts"],
+            ),
+        ];
+        let mut input = Vec::new();
+        for (id, args, declared) in cases {
+            input.extend(framed(&request(*id, args, declared)));
+        }
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, &root).unwrap();
+        for (reply, (id, _, _)) in responses(&output).iter().zip(cases) {
+            assert_failure(reply, *id as u64);
+        }
+        assert_eq!(responses(&output).len(), cases.len());
+
+        let traversal = request(
+            85,
+            &["--emit-js", "../outside.ts", "results/a.js"],
+            &["../outside.ts"],
+        );
+        let mut output = Vec::new();
+        assert!(serve_worker(&mut framed(&traversal).as_slice(), &mut output, &root).is_err());
+        assert!(output.is_empty());
+
+        let mut malformed = request(94, &["--emit-js", "a.ts", "results/a.js"], &["a.ts"]);
+        malformed.extend([24, 95]); // duplicate request_id is a protocol failure, not a retry.
+        let mut output = Vec::new();
+        assert!(serve_worker(&mut framed(&malformed).as_slice(), &mut output, &root).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_source_cannot_escape_after_validation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("source_swap");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(dir.0.join("outside")).unwrap();
+        fs::write(root.join("a.ts"), "export const inside = 1;\n").unwrap();
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/b.ts"), "export const inside = 2;\n").unwrap();
+        fs::write(dir.0.join("outside/a.ts"), "export const secret = 1;\n").unwrap();
+        fs::write(dir.0.join("outside/b.ts"), "export const secret = 2;\n").unwrap();
+        let entries = [
+            Entry {
+                src: "a.ts".into(),
+                js_out: Some("out/a.js".into()),
+                dts_out: None,
+            },
+            Entry {
+                src: "pkg/b.ts".into(),
+                js_out: Some("out/b.js".into()),
+                dts_out: None,
+            },
+        ];
+        let inputs = HashSet::from(["a.ts".to_string(), "pkg/b.ts".to_string()]);
+        assert!(!validate_worker_inputs(&inputs, None, &entries, &root).unwrap());
+        let input_dir = open_worker_root(&root).unwrap();
+
+        fs::rename(root.join("a.ts"), root.join("old-a.ts")).unwrap();
+        symlink("../outside/a.ts", root.join("a.ts")).unwrap();
+        fs::rename(root.join("pkg"), root.join("old-pkg")).unwrap();
+        symlink("../outside", root.join("pkg")).unwrap();
+
+        let options = js_options();
+        let transforms = build_transform_options(&options);
+        let mut worker = Worker {
+            options: &options,
+            transform_options: &transforms,
+            input_root: Some(&root),
+            allocator: Allocator::default(),
+        };
+        for entry in &entries {
+            assert!(matches!(
+                worker_inline_entry(&mut worker, entry, &AtomicUsize::new(0), &input_dir),
+                Err(WorkerError::Failure(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_manifest_swap_after_validation_cannot_escape_pinned_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = worker_test_dir("manifest_swap");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("manifest.txt"), "a.ts\nout/a.js\n").unwrap();
+        fs::write(dir.0.join("outside.txt"), "secret.ts\nout/secret.js\n").unwrap();
+        let pinned = open_worker_root(&root).unwrap();
+        let inputs = HashSet::from(["manifest.txt".to_string()]);
+        assert!(!validate_worker_inputs(&inputs, Some("manifest.txt"), &[], &root).unwrap());
+
+        fs::rename(root.join("manifest.txt"), root.join("original.txt")).unwrap();
+        symlink("../outside.txt", root.join("manifest.txt")).unwrap();
+        assert!(open_worker_manifest(&root, &pinned, "manifest.txt", false).is_err());
+
+        // A manifest that was already a contained symlink still gets validated for
+        // fallback, but its target must be opened from the pinned root.
+        fs::write(root.join("target.txt"), "a.ts\nout/a.js\n").unwrap();
+        fs::remove_file(root.join("manifest.txt")).unwrap();
+        symlink("target.txt", root.join("manifest.txt")).unwrap();
+        assert!(validate_worker_inputs(&inputs, Some("manifest.txt"), &[], &root).unwrap());
+        fs::remove_file(root.join("manifest.txt")).unwrap();
+        symlink("../outside.txt", root.join("manifest.txt")).unwrap();
+        assert!(open_worker_manifest(&root, &pinned, "manifest.txt", true).is_err());
+    }
+
+    #[test]
+    fn worker_rejects_root_replacement_during_request() {
+        let dir = worker_test_dir("root_replacement");
+        let root = dir.0.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const original = 1;\n").unwrap();
+        let pinned = open_worker_root(&root).unwrap();
+        let entries = [Entry {
+            src: "a.ts".into(),
+            js_out: Some("out/a.js".into()),
+            dts_out: None,
+        }];
+        let inputs = HashSet::from(["a.ts".to_string()]);
+        check_worker_root(&root, &pinned).unwrap();
+        assert!(!validate_worker_inputs(&inputs, None, &entries, &root).unwrap());
+
+        fs::rename(&root, dir.0.join("original-private")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.ts"), "export const replacement = 1;\n").unwrap();
+        assert!(!preflight_source_sizes(&entries, &pinned).unwrap());
+        let mut contents = String::new();
+        open_worker_source(&pinned, "a.ts")
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "export const original = 1;\n");
+        assert!(check_worker_root(&root, &pinned).unwrap_err()[0].contains("changed"));
+    }
+
+    #[test]
+    fn worker_bounds_failure_frame_for_enormous_unknown_flag() {
+        let dir = worker_test_dir("failure_frame_budget");
+        let flag = format!("--{}", "\u{e9}".repeat(MAX_INLINE_BYTES));
+        let frame = request(-1, &["--emit-js", &flag], &[]);
+        let mut output = Vec::new();
+        serve_worker(&mut framed(&frame).as_slice(), &mut output, &dir.0).unwrap();
+        let mut bytes = output.as_slice();
+        let reply = read_frame(&mut bytes).unwrap().unwrap();
+        assert!(reply.len() <= MAX_INLINE_BYTES);
+        let fields = fields(&reply);
+        assert_failure(&fields, u64::MAX);
+        let text = std::str::from_utf8(&fields[1].1).unwrap();
+        assert!(text.starts_with("error: unknown flag"));
+        assert!(text.ends_with("... [truncated]\n"));
+        assert!(bytes.is_empty());
+
+        let nearly_full = "x".repeat(MAX_INLINE_BYTES - 34);
+        let text = bounded_failure_text(&[nearly_full, "second error".into()]);
+        assert!(text.len() <= MAX_INLINE_BYTES - 32);
+        assert!(text.ends_with("... [truncated]\n"));
+        assert_eq!(
+            bounded_failure_text(&["short error".into()]),
+            "short error\n"
+        );
+    }
+
+    #[test]
+    fn inline_budget_is_shared_across_threads_and_checked_before_rendering() {
+        for map in [
+            None,
+            Some(SourceMapOutput::File("{}".into())),
+            Some(SourceMapOutput::Inline(
+                "data:application/json;base64,e30=".into(),
+            )),
+        ] {
+            for code in ["export {};", "export {};\n"] {
+                assert_eq!(
+                    rendered_output_len("out/a.js", code, map.as_ref()),
+                    Some(render_output("out/a.js", code, map.as_ref()).len())
+                );
+            }
+        }
+        let buffered = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(
+                    || {
+                        while reserve_inline_output(&buffered, "out/a.js", 7000).is_ok() {}
+                    },
+                );
+            }
+        });
+        assert!(buffered.load(Ordering::Relaxed) <= MAX_INLINE_BYTES);
+        assert_eq!(
+            reserve_inline_output(&buffered, "out/oversized.js", MAX_INLINE_BYTES),
+            Err(WorkerError::OutputTooLarge)
+        );
+        let dir = worker_test_dir("bounded_render");
+        let source = format!("export const blob = \"{}\";\n", "a".repeat(700_000));
+        fs::write(dir.0.join("a.ts"), source).unwrap();
+        let options = js_options();
+        let transforms = build_transform_options(&options);
+        let mut worker = Worker {
+            options: &options,
+            transform_options: &transforms,
+            input_root: Some(&dir.0),
+            allocator: Allocator::default(),
+        };
+        let buffered = AtomicUsize::new(MAX_INLINE_BYTES - 10);
+        let entry = Entry {
+            src: "a.ts".into(),
+            js_out: Some("out/a.js".into()),
+            dts_out: None,
+        };
+        assert_eq!(
+            worker_inline_entry(
+                &mut worker,
+                &entry,
+                &buffered,
+                &open_worker_root(&dir.0).unwrap()
+            ),
+            Err(WorkerError::OutputTooLarge)
+        );
+        assert_eq!(buffered.load(Ordering::Relaxed), MAX_INLINE_BYTES - 10);
+    }
+
+    #[test]
+    fn worker_retries_when_aggregate_output_exceeds_budget() {
+        let dir = worker_test_dir("aggregate_budget");
+        let source = format!("export const blob = \"{}\";\n", "a".repeat(550_000));
+        let first = write_file(&dir.0, "first.ts", &source);
+        let second = write_file(&dir.0, "second.ts", &source);
+        let first = first.to_str().unwrap();
+        let second = second.to_str().unwrap();
+        let mut input = framed(&request(
+            92,
+            &["--emit-js", first, "aggregate/first.js"],
+            &[first],
+        ));
+        input.extend(framed(&request(
+            93,
+            &[
+                "--emit-js",
+                "--cpus",
+                "2",
+                first,
+                "aggregate/first.js",
+                second,
+                "aggregate/second.js",
+            ],
+            &[first, second],
+        )));
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, Path::new(".")).unwrap();
+        let replies = responses(&output);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(
+            u64::from_le_bytes(replies[0][0].1.clone().try_into().unwrap()),
+            0
+        );
+        assert_eq!(inline_files(&replies[0]).len(), 1);
+        assert_fallback(&replies[1], 93, 2);
+    }
+
+    #[test]
+    fn worker_isolates_requests_and_rejects_unsafe_outputs() {
+        let dir = worker_test_dir("worker_isolation");
+        let src = write_file(&dir.0, "a.ts", "export const x: number = 1;\n");
+        let src = src.to_str().unwrap();
+        let out = "worker-inline-unique/a.js";
+        let mut input = Vec::new();
+        for (id, args) in [
+            (7, vec!["--emit-js", src, out]),
+            (8, vec!["--emit-dts", src, "../escape.d.ts"]),
+            (9, vec!["--emit-dts", src, "worker-inline-unique/a.d.ts"]),
+        ] {
+            input.extend(framed(&request(id, &args, &[src])));
+        }
+        let mut output = Vec::new();
+        serve_worker(&mut input.as_slice(), &mut output, Path::new(".")).unwrap();
+        let responses = responses(&output);
+        assert_eq!(responses.len(), 3);
+        for (response, id, code) in [
+            (&responses[0], 7, 0),
+            (&responses[1], 8, 1),
+            (&responses[2], 9, 0),
+        ] {
+            assert_eq!(
+                u64::from_le_bytes(response[0].1.clone().try_into().unwrap()),
+                code
+            );
+            assert_eq!(
+                u64::from_le_bytes(
+                    response
+                        .iter()
+                        .find(|(f, _)| *f == 3)
+                        .unwrap()
+                        .1
+                        .clone()
+                        .try_into()
+                        .unwrap()
+                ),
+                id
+            );
+        }
+        assert!(String::from_utf8_lossy(&responses[1][1].1).contains("invalid worker output path"));
+        assert!(
+            String::from_utf8_lossy(&inline_files(&responses[0])[0].1)
+                .contains("export const x = 1")
+        );
+        assert!(
+            String::from_utf8_lossy(&inline_files(&responses[2])[0].1)
+                .contains("declare const x: number")
+        );
+        assert!(!Path::new(out).exists());
+
+        for paths in [
+            vec![src, "a//b.js"],
+            vec![src, "a/./b.js"],
+            vec![src, "a\\b.js"],
+            vec![src, "a.js", src, "a.js"],
+        ] {
+            assert!(
+                worker_args(
+                    std::iter::once("--emit-js".to_string())
+                        .chain(paths.into_iter().map(str::to_string))
+                        .collect(),
+                    &[src],
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            worker_args(
+                vec!["--emit-js", "--cpus", "17", src, out]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                &[src],
+            ),
+            Err(WorkerError::UnsupportedConfig)
+        );
+    }
+
+    #[test]
+    fn worker_matches_one_shot_bytes_with_manifest_and_maps() {
+        let dir = worker_test_dir("worker_parity");
+        let mut worker_manifest = String::new();
+        let mut disk_manifest = String::new();
+        let mut sources = Vec::new();
+        for i in 0..4 {
+            let src = write_file(
+                &dir.0,
+                &format!("{i}.ts"),
+                &format!("export const x{i}: number = {i};\n"),
+            );
+            worker_manifest.push_str(&format!(
+                "{}\nworker-parity/{i}.js\nworker-parity/{i}.d.ts\n",
+                src.display()
+            ));
+            disk_manifest.push_str(&format!(
+                "{}\n{}\n{}\n",
+                src.display(),
+                dir.0.join(format!("out/{i}.js")).display(),
+                dir.0.join(format!("out/{i}.d.ts")).display()
+            ));
+            sources.push(src);
+        }
+        let manifest = write_file(&dir.0, "manifest.txt", &worker_manifest);
+        let disk_manifest = write_file(&dir.0, "disk-manifest.txt", &disk_manifest);
+        let flags = [
+            "--emit-js",
+            "--emit-dts",
+            "--source-maps",
+            "--declaration-maps",
+            "--source-root",
+            "/src",
+            "--source-root-dir",
+            dir.0.to_str().unwrap(),
+            "--cpus",
+            "4",
+            "--manifest",
+        ];
+        let mut one_shot = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        one_shot.push(disk_manifest.to_str().unwrap().to_string());
+        run(one_shot.into_iter()).unwrap();
+
+        let mut request_args = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        request_args.push(format!("@{}", manifest.display()));
+        let inputs = sources
+            .iter()
+            .map(|src| src.to_str().unwrap())
+            .chain(std::iter::once(manifest.to_str().unwrap()))
+            .collect::<Vec<_>>();
+        let arguments = request_args.iter().map(String::as_str).collect::<Vec<_>>();
+        let wire_request = framed(&request(42, &arguments, &inputs));
+        let mut response = Vec::new();
+        serve_worker(&mut wire_request.as_slice(), &mut response, Path::new(".")).unwrap();
+        let responses = responses(&response);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            u64::from_le_bytes(responses[0][0].1.clone().try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(responses[0][1].1.clone().try_into().unwrap()),
+            42
+        );
+        let files = inline_files(&responses[0]);
+        assert_eq!(files.len(), 16);
+        for (index, (path, bytes)) in files.into_iter().enumerate() {
+            assert!(
+                path.starts_with(&format!("worker-parity/{}.", index / 4)),
+                "{path}"
+            );
+            let disk = dir
+                .0
+                .join("out")
+                .join(path.strip_prefix("worker-parity/").unwrap());
+            assert_eq!(bytes, fs::read(disk).unwrap(), "{path}");
+            assert!(!Path::new(&path).exists(), "worker wrote {path}");
+        }
+    }
+
+    #[test]
+    fn worker_accepts_dash_prefixed_source_after_argument_separator() {
+        let dir = worker_test_dir("dash_source");
+        fs::write(
+            dir.0.join("--example.ts"),
+            "export const value: number = 7;\n",
+        )
+        .unwrap();
+        let arguments = ["--emit-js", "--", "--example.ts", "out/example.js"];
+        let mut output = Vec::new();
+        serve_worker(
+            &mut framed(&request(1, &arguments, &["--example.ts"])).as_slice(),
+            &mut output,
+            &dir.0,
+        )
+        .unwrap();
+        let replies = responses(&output);
+        let files = inline_files(&replies[0]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "out/example.js");
+        assert!(String::from_utf8_lossy(&files[0].1).contains("value = 7"));
+    }
+
+    #[test]
+    fn worker_requires_declared_regular_manifest_and_source_inputs() {
+        let dir = worker_test_dir("worker_inputs");
+        let src = write_file(&dir.0, "a.ts", "export const x: number = 1;\n");
+        let manifest = write_file(
+            &dir.0,
+            "manifest.txt",
+            &format!("{}\nworker-inputs/a.js\n", src.display()),
+        );
+        let args = vec![
+            "--emit-js".to_string(),
+            "--manifest".to_string(),
+            format!("@{}", manifest.display()),
+        ];
+        let manifest_path = manifest.to_str().unwrap();
+        let src_path = src.to_str().unwrap();
+        let missing_manifest = worker_failure(args.clone(), &[src_path]);
+        assert!(
+            missing_manifest[0].contains("undeclared worker input"),
+            "{missing_manifest:?}"
+        );
+        let missing_source = worker_failure(args.clone(), &[manifest_path]);
+        assert!(
+            missing_source[0].contains("undeclared worker input"),
+            "{missing_source:?}"
+        );
+        let result = worker_args(args, &[manifest_path, src_path]).unwrap();
+        assert_eq!(fields(&result).len(), 1);
+
+        let directory_input = worker_failure(
+            vec!["--emit-js", dir.0.to_str().unwrap(), "worker-inputs/a.js"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            &[dir.0.to_str().unwrap()],
+        );
+        assert!(
+            directory_input[0].contains("not a regular file"),
+            "{directory_input:?}"
+        );
+
+        let absolute = fs::canonicalize(&src).unwrap();
+        let absolute = absolute.to_str().unwrap();
+        let error = worker_failure(
+            vec!["--emit-js", absolute, "worker-inputs/a.js"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            &[absolute],
+        );
+        assert!(error[0].contains("invalid worker input path"), "{error:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_file = dir.0.join("alias.ts");
+            symlink("a.ts", &linked_file).unwrap();
+            let linked_file = linked_file.to_str().unwrap();
+            let args = vec!["--emit-js", linked_file, "worker-inputs/a.js"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                worker_args(args, &[linked_file]),
+                Err(WorkerError::UnsupportedConfig)
+            );
+
+            symlink(".", dir.0.join("linked")).unwrap();
+            let linked_parent = dir.0.join("linked/a.ts");
+            let linked_parent = linked_parent.to_str().unwrap();
+            let args = vec!["--emit-js", linked_parent, "worker-inputs/a.js"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let error = worker_failure(args, &[linked_parent]);
+            assert!(error[0].contains("symlinked parent"), "{error:?}");
+
+            symlink("manifest.txt", dir.0.join("alias-manifest.txt")).unwrap();
+            let linked_manifest = dir.0.join("alias-manifest.txt");
+            let linked_manifest = linked_manifest.to_str().unwrap();
+            let args = vec![
+                "--emit-js".to_string(),
+                "--manifest".to_string(),
+                format!("@{linked_manifest}"),
+            ];
+            assert_eq!(
+                worker_args(args, &[linked_manifest, src_path]),
+                Err(WorkerError::UnsupportedConfig)
+            );
+        }
+    }
+
+    #[test]
+    fn worker_bounds_inline_message_and_output_count() {
+        let mut inline = Vec::new();
+        assert!(add_inline_output(&mut inline, "a.js", &vec![0; MAX_INLINE_BYTES]).is_err());
+        assert!(inline.is_empty());
+        let entries: Vec<_> = (0..257)
+            .map(|i| Entry {
+                src: "a.ts".into(),
+                js_out: Some(format!("{i}.js")),
+                dts_out: None,
+            })
+            .collect();
+        assert!(validate_worker_outputs(&js_options(), &entries).is_err());
+        let entries = vec![Entry {
+            src: "a.ts".into(),
+            js_out: Some("a.js".into()),
+            dts_out: Some("a.js.map".into()),
+        }];
+        let options = Options {
+            source_maps: true,
+            ..default_options()
+        };
+        assert!(validate_worker_outputs(&options, &entries).is_err());
+    }
+
+    struct WorkerTestDir(PathBuf);
+
+    impl Drop for WorkerTestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn worker_test_dir(name: &str) -> WorkerTestDir {
+        let path = PathBuf::from(format!("worker_fixture_{name}_{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("out")).unwrap();
+        WorkerTestDir(path)
+    }
+
     fn test_dir(name: &str) -> PathBuf {
         let base = std::env::var_os("TEST_TMPDIR")
             .map(PathBuf::from)
@@ -797,6 +2935,7 @@ mod tests {
         Worker {
             options,
             transform_options: &build_transform_options(options),
+            input_root: None,
             allocator: Allocator::default(),
         }
         .transpile_source(
@@ -1839,6 +3978,27 @@ export class C {
     fn run_rejects_unknown_flag() {
         let err = run(args(&["--emit-js", "--sourcemap", "a.ts", "a.js"])).unwrap_err();
         assert_eq!(err, vec!["error: unknown flag \"--sourcemap\"".to_string()]);
+    }
+
+    #[test]
+    fn run_expands_one_shot_flagfile() {
+        let dir = worker_test_dir("one_shot_flagfile");
+        let src = write_file(&dir.0, "a.ts", "export const value: number = 7;\n");
+        let out = dir.0.join("out/a.js");
+        let flags = dir.0.join("flags.params");
+        fs::write(
+            &flags,
+            format!(
+                "--emit-js\n--source-maps\n--\n{}\n{}\n",
+                src.display(),
+                out.display()
+            ),
+        )
+        .unwrap();
+
+        run(std::iter::once(format!("@{}", flags.display()))).unwrap();
+        assert!(fs::read_to_string(&out).unwrap().contains("value = 7"));
+        assert!(out.with_extension("js.map").exists());
     }
 
     #[test]

@@ -3,6 +3,7 @@ load("@aspect_rules_js//npm:defs.bzl", "npm_link_package")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@bazel_skylib//rules:select_file.bzl", "select_file")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//oxc:defs.bzl", "oxc_transpiler")
 load(":failure_test.bzl", "failure_test")
 
@@ -1640,6 +1641,95 @@ diff_test(
     name = "cpus_test",
     file1 = "cpustest/main.js",
     file2 = "snapshots/main.js",
+)
+
+# Explicit-only integration check: the pinned prebuilt lacks the private worker
+# protocol, so //... must not build this target or its test.
+oxc_transpiler(
+    name = "transpile_clone_private_worker",
+    srcs = [
+        "src/main.ts",
+        "src/util.mts",
+    ],
+    emit_dts = True,
+    experimental_darwin_clone_private_inline_multi = True,
+    out_dir = "cloneprivate",
+    root_dir = "src",
+    tags = ["manual"],
+)
+
+diff_test(
+    name = "clone_private_worker_test",
+    file1 = "cloneprivate/main.js",
+    file2 = "snapshots/main.js",
+    tags = ["manual"],
+)
+
+# 65 TS sources emit 260 outputs. The worker must keep each source's four
+# outputs together while splitting into 256- and 4-output actions.
+genrule(
+    name = "clone_private_partition_srcs",
+    outs = ["bulk_{}.ts".format(i) for i in range(65)],
+    cmd = "for i in $$(seq 0 64); do printf 'export type Item = { value: number }; export const item: Item = { value: %s };\\n' \"$$i\" > \"$(@D)/bulk_$${i}.ts\"; done",
+)
+
+oxc_transpiler(
+    name = "transpile_clone_private_partition",
+    srcs = [":clone_private_partition_srcs"],
+    declaration_maps = True,
+    emit_dts = True,
+    experimental_darwin_clone_private_inline_multi = True,
+    out_dir = "clonepartition",
+    root_dir = ".",
+    source_maps = True,
+    tags = ["manual"],
+)
+
+oxc_transpiler(
+    name = "transpile_clone_private_partition_stock",
+    srcs = [":clone_private_partition_srcs"],
+    declaration_maps = True,
+    emit_dts = True,
+    experimental_darwin_clone_cached_executable = False,
+    out_dir = "clonepartition_stock",
+    root_dir = ".",
+    source_maps = True,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "clone_private_partition_types",
+    srcs = [":transpile_clone_private_partition"],
+    output_group = "types",
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "clone_private_partition_stock_types",
+    srcs = [":transpile_clone_private_partition_stock"],
+    output_group = "types",
+    tags = ["manual"],
+)
+
+build_test(
+    name = "clone_private_partition_test",
+    tags = ["manual"],
+    targets = [
+        ":transpile_clone_private_partition",
+        ":clone_private_partition_types",
+    ],
+)
+
+sh_test(
+    name = "clone_private_partition_parity_test",
+    srcs = ["clone_private_partition_parity_test.sh"],
+    data = [
+        ":clone_private_partition_stock_types",
+        ":clone_private_partition_types",
+        ":transpile_clone_private_partition",
+        ":transpile_clone_private_partition_stock",
+    ],
+    tags = ["manual"],
 )
 
 oxc_transpiler(
